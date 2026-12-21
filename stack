@@ -1,0 +1,76 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export AWS_PROFILE=agentcore AWS_PAGER=""
+region=$(aws --profile agentcore configure get region)
+name=authentik-runtime-skill
+aws_cli() {
+    aws --profile agentcore --region "$region" "$@"
+}
+account=$(aws_cli sts get-caller-identity --query Account --output text)
+if [[ $account != 806486808434 || $region != eu-west-1 ]]; then
+    echo "Unexpected AWS account or region. Stopping." >&2
+    exit 1
+fi
+echo "Verified $account in $region" >&2
+output() {
+    aws_cli cloudformation describe-stacks --stack-name "$1" \
+        --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue|[0]" --output text
+}
+deploy_bucket() {
+    aws_cli cloudformation deploy --stack-name "$name-artifacts" \
+        --template-file artifacts.yaml --no-fail-on-empty-changeset
+}
+case ${1:-} in
+    validate)
+        for file in artifacts.yaml runtime.yaml; do
+            aws_cli cloudformation validate-template --template-body "file://$file" >/dev/null
+        done ;;
+    bucket) deploy_bucket ;;
+    deploy|deploy-service)
+        client=claude
+        if [[ $1 == deploy-service ]]; then client=service; fi
+        python3 -m unittest -q test_server
+        temp=$(mktemp -d)
+        trap 'rm -rf "$temp"' EXIT
+        key=$(python3 - "$temp/code.zip" <<'PY'
+import hashlib, pathlib, sys, zipfile
+out = pathlib.Path(sys.argv[1])
+with zipfile.ZipFile(out, "w") as archive:
+    for name in ["server.py", "skills/greeting/SKILL.md"]:
+        entry = zipfile.ZipInfo(name)
+        entry.external_attr = 0o100644 << 16
+        archive.writestr(entry, pathlib.Path(name).read_bytes())
+print("releases/" + hashlib.sha256(out.read_bytes()).hexdigest() + ".zip")
+PY
+)
+        deploy_bucket
+        bucket=$(output "$name-artifacts" Bucket)
+        aws_cli s3api put-object --bucket "$bucket" --key "$key" --body "$temp/code.zip" \
+            --expected-bucket-owner "$account" >/dev/null
+        aws_cli cloudformation deploy --stack-name "$name" --template-file runtime.yaml \
+            --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+            --parameter-overrides "Bucket=$bucket" "CodeKey=$key" "Client=$client"
+        ;;
+    url)
+        arn=$(output "$name" RuntimeArn)
+        python3 - "$region" "$arn" <<'PY'
+import sys, urllib.parse
+region, arn = sys.argv[1:]
+print(f"https://bedrock-agentcore.{region}.amazonaws.com/runtimes/{urllib.parse.quote(arn, safe='')}/invocations?qualifier=DEFAULT")
+PY
+        ;;
+    status)
+        aws_cli bedrock-agentcore-control get-agent-runtime \
+            --agent-runtime-id "$(output "$name" RuntimeId)" \
+            --query '{status:status,version:agentRuntimeVersion,protocol:protocolConfiguration,platform:platformVersion,idle:lifecycleConfiguration.idleRuntimeSessionTimeout,auth:authorizerConfiguration.customJWTAuthorizer}' ;;
+    delete)
+        bucket=$(output "$name-artifacts" Bucket)
+        [[ $bucket == "$name-artifacts-codebucket-"* ]] || exit 1
+        aws_cli cloudformation delete-stack --stack-name "$name"
+        aws_cli cloudformation wait stack-delete-complete --stack-name "$name"
+        aws_cli s3 rm "s3://$bucket/releases/" --recursive --exclude '*' --include '*.zip'
+        aws_cli cloudformation delete-stack --stack-name "$name-artifacts"
+        aws_cli cloudformation wait stack-delete-complete --stack-name "$name-artifacts" ;;
+    *) echo "Usage: ./stack validate|deploy|url|status|delete|deploy-service" >&2; exit 2 ;;
+esac

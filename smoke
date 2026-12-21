@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+url=$(./stack url)
+case ${1:-} in
+    "") RUNTIME_URL="$url" exec python3 smoke.py ;;
+    --service)
+        [[ $url =~ ^[a-zA-Z0-9_./:%?=-]+$ ]] || exit 1
+        ssh -T five "cd ~/authentik && docker compose exec -T -e RUNTIME_URL='$url' -e TEST_SERVICE=1 server ak shell" < smoke.py ;;
+    *) echo "Usage: ./smoke [--service]" >&2; exit 2 ;;
+esac

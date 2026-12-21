@@ -1,0 +1,7 @@
+.envrc
+.env
+.env.*
+.direnv/
+*.pem
+*.key
+__pycache__/

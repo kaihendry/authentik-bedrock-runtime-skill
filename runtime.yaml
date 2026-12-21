@@ -1,0 +1,77 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Authentik-protected greeting skill on AgentCore Runtime
+Parameters:
+  Bucket:
+    Type: String
+  CodeKey:
+    Type: String
+    AllowedPattern: 'releases/[a-f0-9]{64}\.zip'
+  Client:
+    Type: String
+    Default: claude
+    AllowedValues: [claude, service]
+Conditions:
+  ClaudeLogin: !Equals [!Ref Client, claude]
+Resources:
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/authentik_greeting_skill-*'
+      Policies:
+        - PolicyName: ReadServerZip
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${CodeKey}'
+  SkillRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: authentik_greeting_skill
+      Description: Greeting skill and echo tool for Claude Code
+      RoleArn: !GetAtt ExecutionRole.Arn
+      PlatformVersion: V2
+      CpuConfigurations:
+        - Architecture: ARM64
+      ProtocolConfiguration: MCP
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      LifecycleConfiguration:
+        IdleRuntimeSessionTimeout: 60
+        MaxLifetime: 3600
+      AgentRuntimeArtifact:
+        CodeConfiguration:
+          Runtime: PYTHON_3_13
+          EntryPoint: [server.py]
+          Code:
+            S3:
+              Bucket: !Ref Bucket
+              Prefix: !Ref CodeKey
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          DiscoveryUrl: !If
+            - ClaudeLogin
+            - https://id.dabase.com/application/o/agentcore-echo-claude/.well-known/openid-configuration
+            - https://id.dabase.com/application/o/agentcore-echo/.well-known/openid-configuration
+          AllowedAudience:
+            - !If [ClaudeLogin, 'https://claude.ai/oauth/claude-code-client-metadata', agentcore-echo-806486808434]
+          AllowedScopes: !If [ClaudeLogin, [openid, offline_access], [openid]]
+Outputs:
+  RuntimeArn:
+    Value: !GetAtt SkillRuntime.AgentRuntimeArn
+  RuntimeId:
+    Value: !GetAtt SkillRuntime.AgentRuntimeId
+  Login:
+    Value: !Ref Client
